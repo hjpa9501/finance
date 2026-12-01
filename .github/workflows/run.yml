@@ -2,8 +2,8 @@ name: US Premarket Simulator
 
 on:
   workflow_dispatch:
-  schedule:
-    - cron: '0 9 * * 1-5'
+schedule:
+    - cron: '40 8 * * 1-5'
     - cron: '30 14 * * 1-5'
 
 permissions:
