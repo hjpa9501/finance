@@ -1,17 +1,13 @@
 name: US Premarket Simulator
 
 on:
-  # 1. 수동 테스트용 버튼 활성화
   workflow_dispatch:
-  # 2. 매일 자동 실행 스케줄 (UTC 시간 기준)
-  # - UTC 09:00 = 한국 시간 오후 6시 00분 (1부 시작)
-  # - UTC 14:30 = 한국 시간 밤 11시 30분 (2부 시작 -> 새벽 3시 강제청산)
   schedule:
     - cron: '0 9 * * 1-5'
     - cron: '30 14 * * 1-5'
 
 permissions:
-  contents: write  # 생성된 엑셀 파일을 저장소에 자동 업로드하기 위한 권한
+  contents: write
 
 jobs:
   run-simulator:
@@ -21,6 +17,9 @@ jobs:
     steps:
       - name: 저장소 코드 불러오기
         uses: actions/checkout@v4
+
+      - name: 파일 목록 확인
+        run: ls -la
 
       - name: 파이썬 설치
         uses: actions/setup-python@v5
@@ -36,10 +35,14 @@ jobs:
           python -u premarket_sim.py
 
       - name: 매매 일지 엑셀 파일 자동 저장(Commit & Push)
-        if: always()
+        if: success()
         run: |
           git config --local user.email "action@github.com"
           git config --local user.name "GitHub Action Bot"
-          git add *.xlsx
-          git commit -m "Update trade log" || exit 0
-          git push
+          if ls *.xlsx 1> /dev/null 2>&1; then
+            git add *.xlsx
+            git commit -m "Update trade log"
+            git push
+          else
+            echo "생성된 엑셀 파일이 없어 업로드를 건너뜁니다."
+          fi
