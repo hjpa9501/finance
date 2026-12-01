@@ -1,0 +1,298 @@
+import time
+import threading
+import requests
+from bs4 import BeautifulSoup
+import yfinance as yf
+import pandas as pd
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
+import os
+
+# ==========================================
+# [사용자 설정 구역]
+# ==========================================
+MAX_STOCKS = 10            # 최대 동시 감시 종목 수 (10개)
+INVEST_PER_STOCK = 500.0   # 종목당 매수 한도 ($500)
+WAIT_SECONDS = 180         # 선별 후 지켜보는 시간 (3분 = 180초)
+DROP_CANCEL_PCT = -3.0     # 3분 대기 중 하락 매수 포기 기준 (-3%)
+TAKE_PROFIT_PCT = 5.0      # 익절 기준 (+5%)
+STOP_LOSS_PCT = -3.0       # 손절 기준 (-3%)
+CHECK_INTERVAL = 5         # 주가 감시 주기 (5초)
+FORCE_EXIT_HOUR = 3        # 최종 강제 청산 시각 (한국 시간 새벽 3시)
+FORCE_EXIT_MINUTE = 0
+
+# GitHub Actions 6시간 제한 회피용: 한 번 실행 시 최대 5시간 20분(19200초) 가동 후 안전 종료
+MAX_RUN_SECONDS = 19200
+
+def get_korea_now():
+    return datetime.now(ZoneInfo("Asia/Seoul"))
+
+def get_us_now():
+    return datetime.now(ZoneInfo("America/New_York"))
+
+# 날짜별 엑셀 파일명 (자정이 지나도 같은 날 세션으로 묶기 위해 오후 4시 이전이면 전날 날짜 사용)
+def get_session_excel_filename():
+    kr_now = get_korea_now()
+    session_date = kr_now - timedelta(days=1) if kr_now.hour < 12 else kr_now
+    return f"trade_log_{session_date.strftime('%Y%m%d')}.xlsx"
+
+EXCEL_FILENAME = get_session_excel_filename()
+
+active_tickers = set()
+completed_tickers = set()
+trade_records = []
+lock = threading.Lock()
+stop_event = threading.Event()
+exit_reason = "SESSION_END"
+
+# 기존에 같은 날 저장된 엑셀 파일이 있으면 불러와서 이어쓰기 (1부 -> 2부 데이터 유지)
+if os.path.exists(EXCEL_FILENAME):
+    try:
+        existing_df = pd.read_excel(EXCEL_FILENAME)
+        trade_records = existing_df.to_dict("records")
+        for r in trade_records:
+            completed_tickers.add(r.get("티커"))
+        print(f"📂 기존 매매 기록({EXCEL_FILENAME}) {len(trade_records)}건을 불러왔습니다.")
+    except Exception as e:
+        print(f"⚠️ 기존 엑셀 불러오기 실패: {e}")
+
+
+def is_force_exit_time():
+    """한국 시간 새벽 3시(03:00 ~ 15:59)인지 확인"""
+    kr_now = get_korea_now()
+    if kr_now.hour >= 16 or kr_now.hour < FORCE_EXIT_HOUR:
+        return False
+    if kr_now.hour == FORCE_EXIT_HOUR and kr_now.minute < FORCE_EXIT_MINUTE:
+        return False
+    return True
+
+
+def get_realtime_premarket_price(ticker):
+    try:
+        stock = yf.Ticker(ticker)
+        info = stock.info
+        price = info.get("preMarketPrice") or info.get("regularMarketPrice") or info.get("currentPrice")
+        return float(price) if price else None
+    except Exception:
+        return None
+
+
+def save_to_excel(record):
+    with lock:
+        trade_records.append(record)
+        df = pd.DataFrame(trade_records)
+        df.to_excel(EXCEL_FILENAME, index=False, engine='openpyxl')
+        print(f"💾 [엑셀 기록] {record['티커']} ({record['상태']}) -> {EXCEL_FILENAME}")
+
+
+def scan_premarket_top10():
+    url = "https://stockanalysis.com/markets/premarket/gainers/"
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+    }
+    try:
+        res = requests.get(url, headers=headers, timeout=10)
+        soup = BeautifulSoup(res.text, "lxml")
+        table = soup.find("table")
+        if not table:
+            return []
+
+        rows = table.find_all("tr")[1:30]
+        candidates = []
+
+        for row in rows:
+            cols = [col.text.strip() for col in row.find_all("td")]
+            if len(cols) < 6:
+                continue
+
+            symbol = cols[1]
+            price_str = cols[4].replace("$", "").replace(",", "")
+            vol_str = cols[5].replace(",", "")
+
+            try:
+                price = float(price_str)
+                volume = int(vol_str) if vol_str.isdigit() else 0
+            except ValueError:
+                continue
+
+            if price >= 2.0 and volume >= 100000:
+                candidates.append(symbol)
+                if len(candidates) >= MAX_STOCKS:
+                    break
+        return candidates
+    except Exception as e:
+        print(f"⚠️ 급등주 스캔 오류: {e}")
+        return []
+
+
+def trade_worker(ticker):
+    print(f"👀 [{ticker}] 선별 완료! 3분 관찰 시작...")
+    initial_price = get_realtime_premarket_price(ticker)
+    if not initial_price:
+        with lock:
+            active_tickers.discard(ticker)
+            completed_tickers.add(ticker)
+        return
+
+    detect_time = get_korea_now().strftime("%H:%M:%S")
+    elapsed = 0
+    current_price = initial_price
+
+    # 1. 3분간 관찰
+    while elapsed < WAIT_SECONDS:
+        if stop_event.is_set():
+            with lock:
+                active_tickers.discard(ticker)
+            return
+
+        time.sleep(CHECK_INTERVAL)
+        elapsed += CHECK_INTERVAL
+        
+        latest = get_realtime_premarket_price(ticker)
+        if latest:
+            current_price = latest
+            diff_pct = ((current_price - initial_price) / initial_price) * 100
+            if diff_pct <= DROP_CANCEL_PCT:
+                print(f"🚫 [{ticker}] 3분 내 급락({diff_pct:.2f}%) 매수 포기")
+                save_to_excel({
+                    "날짜": get_korea_now().strftime("%Y-%m-%d"),
+                    "티커": ticker,
+                    "상태": "매수포기(3분내하락)",
+                    "첫감시가($)": round(initial_price, 2),
+                    "매수가($)": 0,
+                    "매도가($)": 0,
+                    "매수수량": 0,
+                    "투자금($)": 0,
+                    "손익금($)": 0,
+                    "수익률(%)": round(diff_pct, 2),
+                    "진입시각": detect_time,
+                    "종료시각": get_korea_now().strftime("%H:%M:%S")
+                })
+                with lock:
+                    active_tickers.discard(ticker)
+                    completed_tickers.add(ticker)
+                return
+
+    if stop_event.is_set():
+        with lock:
+            active_tickers.discard(ticker)
+        return
+
+    # 2. 가상 매수
+    buy_price = get_realtime_premarket_price(ticker) or current_price
+    shares = int(INVEST_PER_STOCK // buy_price)
+    if shares <= 0:
+        with lock:
+            active_tickers.discard(ticker)
+            completed_tickers.add(ticker)
+        return
+
+    actual_invest = round(shares * buy_price, 2)
+    buy_time = get_korea_now().strftime("%H:%M:%S")
+    print(f"🛒 [{ticker}] 가상 매수: {shares}주 @ ${buy_price:.2f}")
+
+    # 3. 감시 및 청산
+    while True:
+        time.sleep(CHECK_INTERVAL)
+        now_price = get_realtime_premarket_price(ticker) or buy_price
+        profit_pct = ((now_price - buy_price) / buy_price) * 100
+
+        if stop_event.is_set():
+            sell_time = get_korea_now().strftime("%H:%M:%S")
+            pnl_dollar = round((now_price - buy_price) * shares, 2)
+            label = "강제청산(03:00)" if exit_reason == "FORCE_3AM" else "세션전환청산(23:25)"
+            print(f"⏰ [{ticker}] {label} | 매도: ${now_price:.2f} | 손익: ${pnl_dollar:+.2f}")
+            save_to_excel({
+                "날짜": get_korea_now().strftime("%Y-%m-%d"),
+                "티커": ticker,
+                "상태": label,
+                "첫감시가($)": round(initial_price, 2),
+                "매수가($)": round(buy_price, 2),
+                "매도가($)": round(now_price, 2),
+                "매수수량": shares,
+                "투자금($)": actual_invest,
+                "손익금($)": pnl_dollar,
+                "수익률(%)": round(profit_pct, 2),
+                "진입시각": buy_time,
+                "종료시각": sell_time
+            })
+            break
+
+        if profit_pct >= TAKE_PROFIT_PCT or profit_pct <= STOP_LOSS_PCT:
+            status = "익절매도(+5%)" if profit_pct >= TAKE_PROFIT_PCT else "손절매도(-3%)"
+            sell_time = get_korea_now().strftime("%H:%M:%S")
+            pnl_dollar = round((now_price - buy_price) * shares, 2)
+            print(f"🔔 [{ticker}] {status} | 매도: ${now_price:.2f} | 손익: ${pnl_dollar:+.2f}")
+            save_to_excel({
+                "날짜": get_korea_now().strftime("%Y-%m-%d"),
+                "티커": ticker,
+                "상태": status,
+                "첫감시가($)": round(initial_price, 2),
+                "매수가($)": round(buy_price, 2),
+                "매도가($)": round(now_price, 2),
+                "매수수량": shares,
+                "투자금($)": actual_invest,
+                "손익금($)": pnl_dollar,
+                "수익률(%)": round(profit_pct, 2),
+                "진입시각": buy_time,
+                "종료시각": sell_time
+            })
+            break
+
+    with lock:
+        active_tickers.discard(ticker)
+        completed_tickers.add(ticker)
+
+
+def main():
+    global exit_reason
+    us_now = get_us_now()
+    if us_now.weekday() >= 5:
+        print("💤 미국 주말이므로 실행하지 않고 종료합니다.")
+        return
+
+    start_ts = time.time()
+    print(f"🚀 시뮬레이터 가동 시작 (한국시간: {get_korea_now().strftime('%Y-%m-%d %H:%M:%S')})")
+    workers = []
+
+    while True:
+        # 새벽 3시 도달 체크
+        if is_force_exit_time():
+            print("⏰ 새벽 3시 강제 청산 시각 도달!")
+            exit_reason = "FORCE_3AM"
+            stop_event.set()
+            for w in workers:
+                w.join(timeout=15)
+            break
+
+        # GitHub Actions 6시간 제한 도달 전 안전 종료 체크
+        if time.time() - start_ts >= MAX_RUN_SECONDS:
+            print("🔄 세션 최대 가동 시간(5시간 20분) 도달! 기록 저장을 위해 안전 종료합니다.")
+            exit_reason = "SESSION_END"
+            stop_event.set()
+            for w in workers:
+                w.join(timeout=15)
+            break
+
+        with lock:
+            current_count = len(active_tickers)
+
+        if current_count < MAX_STOCKS:
+            top_tickers = scan_premarket_top10()
+            for ticker in top_tickers:
+                with lock:
+                    if len(active_tickers) >= MAX_STOCKS:
+                        break
+                    if ticker not in active_tickers and ticker not in completed_tickers:
+                        active_tickers.add(ticker)
+                        t = threading.Thread(target=trade_worker, args=(ticker,), daemon=True)
+                        t.start()
+                        workers.append(t)
+                        time.sleep(1)
+
+        time.sleep(30)
+
+    print(f"✅ 세션 종료 완료. 결과 파일: {EXCEL_FILENAME}")
+
+if __name__ == "__main__":
+    main()
