@@ -21,7 +21,7 @@ CHECK_INTERVAL = 5         # 주가 감시 주기 (5초)
 FORCE_EXIT_HOUR = 3        # 최종 강제 청산 시각 (한국 시간 새벽 3시)
 FORCE_EXIT_MINUTE = 0
 
-# GitHub Actions 6시간 제한 회피용: 한 번 실행 시 최대 5시간 20분(19200초) 가동 후 안전 종료
+# GitHub Actions 6시간 제한 회피용 (5시간 20분 가동 후 안전 종료)
 MAX_RUN_SECONDS = 19200
 
 def get_korea_now():
@@ -30,7 +30,6 @@ def get_korea_now():
 def get_us_now():
     return datetime.now(ZoneInfo("America/New_York"))
 
-# 날짜별 엑셀 파일명 (자정이 지나도 같은 날 세션으로 묶기 위해 오후 4시 이전이면 전날 날짜 사용)
 def get_session_excel_filename():
     kr_now = get_korea_now()
     session_date = kr_now - timedelta(days=1) if kr_now.hour < 12 else kr_now
@@ -45,7 +44,6 @@ lock = threading.Lock()
 stop_event = threading.Event()
 exit_reason = "SESSION_END"
 
-# 기존에 같은 날 저장된 엑셀 파일이 있으면 불러와서 이어쓰기 (1부 -> 2부 데이터 유지)
 if os.path.exists(EXCEL_FILENAME):
     try:
         existing_df = pd.read_excel(EXCEL_FILENAME)
@@ -57,8 +55,37 @@ if os.path.exists(EXCEL_FILENAME):
         print(f"⚠️ 기존 엑셀 불러오기 실패: {e}")
 
 
+def wait_until_premarket_open():
+    """미국 동부시간 오전 04:00 (프리장 개장)까지 자동 대기"""
+    while True:
+        us_now = get_us_now()
+        kr_now = get_korea_now()
+
+        if us_now.weekday() >= 5:
+            print("💤 현재 미국 주말입니다. 종료합니다.")
+            return False
+
+        premarket_open_us = us_now.replace(hour=4, minute=0, second=0, microsecond=0)
+
+        # 이미 프리장 개장 이후 ~ 한국 새벽 3시 이전이면 즉시 시작
+        if us_now >= premarket_open_us:
+            if kr_now.hour < FORCE_EXIT_HOUR or kr_now.hour >= 16:
+                return True
+
+        # 프리장 개장 전이라면 대기
+        if us_now < premarket_open_us:
+            remaining = (premarket_open_us - us_now).total_seconds()
+            open_kr_time = premarket_open_us.astimezone(ZoneInfo("Asia/Seoul"))
+            mins, secs = divmod(int(remaining), 60)
+            hours, mins = divmod(mins, 60)
+            print(f"⏳ 프리장 개장 대기 중... [예정: 한국시간 {open_kr_time.strftime('%H:%M:%S')}] (남은 시간: {hours}시간 {mins}분)")
+            time.sleep(min(30, remaining))
+        else:
+            print("💤 오늘 장은 이미 마감(새벽 3시 이후)되었습니다. 종료합니다.")
+            return False
+
+
 def is_force_exit_time():
-    """한국 시간 새벽 3시(03:00 ~ 15:59)인지 확인"""
     kr_now = get_korea_now()
     if kr_now.hour >= 16 or kr_now.hour < FORCE_EXIT_HOUR:
         return False
@@ -138,7 +165,6 @@ def trade_worker(ticker):
     elapsed = 0
     current_price = initial_price
 
-    # 1. 3분간 관찰
     while elapsed < WAIT_SECONDS:
         if stop_event.is_set():
             with lock:
@@ -178,7 +204,6 @@ def trade_worker(ticker):
             active_tickers.discard(ticker)
         return
 
-    # 2. 가상 매수
     buy_price = get_realtime_premarket_price(ticker) or current_price
     shares = int(INVEST_PER_STOCK // buy_price)
     if shares <= 0:
@@ -191,7 +216,6 @@ def trade_worker(ticker):
     buy_time = get_korea_now().strftime("%H:%M:%S")
     print(f"🛒 [{ticker}] 가상 매수: {shares}주 @ ${buy_price:.2f}")
 
-    # 3. 감시 및 청산
     while True:
         time.sleep(CHECK_INTERVAL)
         now_price = get_realtime_premarket_price(ticker) or buy_price
@@ -246,17 +270,17 @@ def trade_worker(ticker):
 
 def main():
     global exit_reason
-    us_now = get_us_now()
-    if us_now.weekday() >= 5:
-        print("💤 미국 주말이므로 실행하지 않고 종료합니다.")
+    print(f"🚀 시뮬레이터 초기화 (한국시간: {get_korea_now().strftime('%Y-%m-%d %H:%M:%S')})")
+
+    # 프리장 개장 시간까지 대기 (주말이거나 이미 마감 후면 종료)
+    if not wait_until_premarket_open():
         return
 
     start_ts = time.time()
-    print(f"🚀 시뮬레이터 가동 시작 (한국시간: {get_korea_now().strftime('%Y-%m-%d %H:%M:%S')})")
+    print(f"🔥 프리장 가동 시작! (한국시간: {get_korea_now().strftime('%H:%M:%S')})")
     workers = []
 
     while True:
-        # 새벽 3시 도달 체크
         if is_force_exit_time():
             print("⏰ 새벽 3시 강제 청산 시각 도달!")
             exit_reason = "FORCE_3AM"
@@ -265,7 +289,6 @@ def main():
                 w.join(timeout=15)
             break
 
-        # GitHub Actions 6시간 제한 도달 전 안전 종료 체크
         if time.time() - start_ts >= MAX_RUN_SECONDS:
             print("🔄 세션 최대 가동 시간(5시간 20분) 도달! 기록 저장을 위해 안전 종료합니다.")
             exit_reason = "SESSION_END"
