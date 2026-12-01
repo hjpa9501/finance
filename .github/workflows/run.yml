@@ -18,9 +18,6 @@ jobs:
       - name: 저장소 코드 불러오기
         uses: actions/checkout@v4
 
-      - name: 파일 목록 확인
-        run: ls -la
-
       - name: 파이썬 설치
         uses: actions/setup-python@v5
         with:
