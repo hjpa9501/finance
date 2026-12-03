@@ -3,8 +3,8 @@ name: US Premarket Simulator
 on:
   workflow_dispatch:
   schedule:
-    - cron: '40 8 * * 1-5'
-    - cron: '30 14 * * 1-5'
+    - cron: '0 7 * * 1-5'
+    - cron: '30 13 * * 1-5'
 
 permissions:
   contents: write
@@ -32,13 +32,14 @@ jobs:
           python -u premarket_sim.py
 
       - name: 매매 일지 엑셀 파일 자동 저장(Commit & Push)
-        if: success()
+        if: always()
         run: |
           git config --local user.email "action@github.com"
           git config --local user.name "GitHub Action Bot"
           if ls *.xlsx 1> /dev/null 2>&1; then
+            git pull --rebase origin main || true
             git add *.xlsx
-            git commit -m "Update trade log"
+            git commit -m "Update trade log" || exit 0
             git push
           else
             echo "생성된 엑셀 파일이 없어 업로드를 건너뜁니다."
