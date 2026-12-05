@@ -9,15 +9,16 @@ from zoneinfo import ZoneInfo
 import os
 
 # ==========================================
-# [사용자 설정 구역 - 1차 튜닝 반영]
+# [사용자 설정 구역 - 2차 튜닝 반영]
 # ==========================================
 MAX_STOCKS = 10            # 최대 동시 감시 종목 수 (10개)
 INVEST_PER_STOCK = 500.0   # 종목당 매수 한도 ($500)
-WAIT_SECONDS = 180         # 선별 후 지켜보는 시간 (3분 = 180초)
-DROP_CANCEL_PCT = -3.0     # 3분 대기 중 하락 매수 포기 기준 (-3%)
-MIN_RISE_PCT = 0.5         # 3분 경과 후 최소 이 비율(+0.5%) 이상 상승 시에만 매수
-TAKE_PROFIT_PCT = 6.0      # 익절 기준 (+6.0%로 상향)
-STOP_LOSS_PCT = -4.5       # 손절 기준 (-4.5%로 완화하여 흔들림 방어)
+WAIT_SECONDS = 120         # 선별 후 지켜보는 시간 (2분 = 120초)
+DROP_CANCEL_PCT = -3.0     # 2분 대기 중 하락 매수 포기 기준 (-3.0%)
+MIN_RISE_PCT = 0.5         # 2분 경과 후 최소 상승 기준 (+0.5%)
+MAX_RISE_PCT = 5.0         # 2분 경과 후 최대 추격 허용 상한선 (+5.0%)
+TAKE_PROFIT_PCT = 6.0      # 익절 기준 (+6.0%)
+STOP_LOSS_PCT = -4.5       # 손절 기준 (-4.5%)
 CHECK_INTERVAL = 5         # 주가 감시 주기 (5초)
 FORCE_EXIT_HOUR = 3        # 최종 강제 청산 시각 (한국 시간 새벽 3시)
 FORCE_EXIT_MINUTE = 0
@@ -57,7 +58,7 @@ if os.path.exists(EXCEL_FILENAME):
 
 
 def wait_until_premarket_open():
-    """미국 동부시간 오전 04:00 (프리장 개장)까지 자동 대기"""
+    """미국 동부시간 오전 04:02 (프리장 개장 2분 후)까지 자동 대기"""
     while True:
         us_now = get_us_now()
         kr_now = get_korea_now()
@@ -66,7 +67,8 @@ def wait_until_premarket_open():
             print("💤 현재 미국 주말입니다. 종료합니다.")
             return False
 
-        premarket_open_us = us_now.replace(hour=4, minute=0, second=0, microsecond=0)
+        # 전날 잔재 급등주 쏟아짐 회피를 위해 개장 2분 후(04:02)부터 시작
+        premarket_open_us = us_now.replace(hour=4, minute=2, second=0, microsecond=0)
 
         if us_now >= premarket_open_us:
             if kr_now.hour < FORCE_EXIT_HOUR or kr_now.hour >= 16:
@@ -77,7 +79,7 @@ def wait_until_premarket_open():
             open_kr_time = premarket_open_us.astimezone(ZoneInfo("Asia/Seoul"))
             mins, secs = divmod(int(remaining), 60)
             hours, mins = divmod(mins, 60)
-            print(f"⏳ 프리장 개장 대기 중... [예정: 한국시간 {open_kr_time.strftime('%H:%M:%S')}] (남은 시간: {hours}시간 {mins}분)")
+            print(f"⏳ 프리장 개장 대기 중... [스캔 시작: 한국시간 {open_kr_time.strftime('%H:%M:%S')}] (남은 시간: {hours}시간 {mins}분)")
             time.sleep(min(30, remaining))
         else:
             print("💤 오늘 장은 이미 마감(새벽 3시 이후)되었습니다. 종료합니다.")
@@ -162,7 +164,7 @@ def scan_premarket_top10():
 
 
 def trade_worker(ticker):
-    print(f"👀 [{ticker}] 선별 완료! 3분 관찰 시작...")
+    # 데이터 소스 일원화: 선별 즉시 yfinance 실시간 가격을 첫 감시가로 고정
     initial_price = get_realtime_premarket_price(ticker)
     if not initial_price:
         with lock:
@@ -170,11 +172,12 @@ def trade_worker(ticker):
             completed_tickers.add(ticker)
         return
 
+    print(f"👀 [{ticker}] 선별 완료 (기준가: ${initial_price:.2f})! 2분 관찰 시작...")
     detect_time = get_korea_now().strftime("%H:%M:%S")
     elapsed = 0
     current_price = initial_price
 
-    # 1. 3분간 관찰
+    # 1. 2분간 관찰
     while elapsed < WAIT_SECONDS:
         if stop_event.is_set() or is_no_entry_time():
             with lock:
@@ -189,11 +192,11 @@ def trade_worker(ticker):
             current_price = latest
             diff_pct = ((current_price - initial_price) / initial_price) * 100
             if diff_pct <= DROP_CANCEL_PCT:
-                print(f"🚫 [{ticker}] 3분 내 급락({diff_pct:.2f}%) 매수 포기")
+                print(f"🚫 [{ticker}] 2분 내 급락({diff_pct:.2f}%) 매수 포기")
                 save_to_excel({
                     "날짜": get_korea_now().strftime("%Y-%m-%d"),
                     "티커": ticker,
-                    "상태": "매수포기(3분내하락)",
+                    "상태": "매수포기(2분내하락)",
                     "첫감시가($)": round(initial_price, 2),
                     "매수가($)": 0,
                     "매도가($)": 0,
@@ -214,16 +217,37 @@ def trade_worker(ticker):
             active_tickers.discard(ticker)
         return
 
-    # 2. 3분 경과 후 추세 확인 (최소 +0.5% 이상 상승했는지 검증)
+    # 2. 2분 경과 후 적정 상승 구간 검증 (+0.5% ~ +5.0%)
     buy_price = get_realtime_premarket_price(ticker) or current_price
     rise_pct = ((buy_price - initial_price) / initial_price) * 100
 
     if rise_pct < MIN_RISE_PCT:
-        print(f"⏸️ [{ticker}] 3분간 상승 탄력 부족({rise_pct:+.2f}% < +{MIN_RISE_PCT}%) 매수 보류")
+        print(f"⏸️ [{ticker}] 2분간 상승 탄력 부족({rise_pct:+.2f}% < +{MIN_RISE_PCT}%) 매수 보류")
         save_to_excel({
             "날짜": get_korea_now().strftime("%Y-%m-%d"),
             "티커": ticker,
             "상태": "매수포기(탄력부족)",
+            "첫감시가($)": round(initial_price, 2),
+            "매수가($)": 0,
+            "매도가($)": 0,
+            "매수수량": 0,
+            "투자금($)": 0,
+            "손익금($)": 0,
+            "수익률(%)": round(rise_pct, 2),
+            "진입시각": detect_time,
+            "종료시각": get_korea_now().strftime("%H:%M:%S")
+        })
+        with lock:
+            active_tickers.discard(ticker)
+            completed_tickers.add(ticker)
+        return
+
+    if rise_pct > MAX_RISE_PCT:
+        print(f"🔥 [{ticker}] 2분 내 과열 급등({rise_pct:+.2f}% > +{MAX_RISE_PCT}%) 추격 매수 포기")
+        save_to_excel({
+            "날짜": get_korea_now().strftime("%Y-%m-%d"),
+            "티커": ticker,
+            "상태": "매수포기(과열추격)",
             "첫감시가($)": round(initial_price, 2),
             "매수가($)": 0,
             "매도가($)": 0,
@@ -248,7 +272,7 @@ def trade_worker(ticker):
 
     actual_invest = round(shares * buy_price, 2)
     buy_time = get_korea_now().strftime("%H:%M:%S")
-    print(f"🛒 [{ticker}] 상승 확인({rise_pct:+.2f}%) 가상 매수: {shares}주 @ ${buy_price:.2f}")
+    print(f"🛒 [{ticker}] 적정 상승 확인({rise_pct:+.2f}%) 가상 매수: {shares}주 @ ${buy_price:.2f}")
 
     # 3. 감시 및 청산
     while True:
@@ -334,7 +358,7 @@ def main():
         with lock:
             current_count = len(active_tickers)
 
-        # 22:00 ~ 23:29 신규 매수 금지 시간대에는 스캔 중단 (기존 보유 종목 감시만 유지)
+        # 22:00 ~ 23:29 신규 매수 금지 시간대에는 스캔 중단
         if not is_no_entry_time() and current_count < MAX_STOCKS:
             top_tickers = scan_premarket_top10()
             for ticker in top_tickers:
