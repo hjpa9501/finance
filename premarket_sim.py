@@ -9,14 +9,16 @@ from zoneinfo import ZoneInfo
 import os
 
 # ==========================================
-# [사용자 설정 구역 - 2차 튜닝 반영]
+# [사용자 설정 구역 - 3차 튜닝 반영]
 # ==========================================
 MAX_STOCKS = 10            # 최대 동시 감시 종목 수 (10개)
 INVEST_PER_STOCK = 500.0   # 종목당 매수 한도 ($500)
+MIN_PRICE = 2.0            # 최소 주가 ($2.0 이상)
+MAX_PRICE = 20.0           # 최대 주가 ($20.0 이하 - 고가주 호가 갭 손실 방지)
 WAIT_SECONDS = 120         # 선별 후 지켜보는 시간 (2분 = 120초)
 DROP_CANCEL_PCT = -3.0     # 2분 대기 중 하락 매수 포기 기준 (-3.0%)
-MIN_RISE_PCT = 0.5         # 2분 경과 후 최소 상승 기준 (+0.5%)
-MAX_RISE_PCT = 5.0         # 2분 경과 후 최대 추격 허용 상한선 (+5.0%)
+MIN_RISE_PCT = 0.2         # 2분 경과 후 최소 상승 기준 (+0.2%)
+MAX_RISE_PCT = 6.5         # 2분 경과 후 최대 추격 허용 상한선 (+6.5%)
 TAKE_PROFIT_PCT = 6.0      # 익절 기준 (+6.0%)
 STOP_LOSS_PCT = -4.5       # 손절 기준 (-4.5%)
 CHECK_INTERVAL = 5         # 주가 감시 주기 (5초)
@@ -67,7 +69,6 @@ def wait_until_premarket_open():
             print("💤 현재 미국 주말입니다. 종료합니다.")
             return False
 
-        # 전날 잔재 급등주 쏟아짐 회피를 위해 개장 2분 후(04:02)부터 시작
         premarket_open_us = us_now.replace(hour=4, minute=2, second=0, microsecond=0)
 
         if us_now >= premarket_open_us:
@@ -87,11 +88,17 @@ def wait_until_premarket_open():
 
 
 def is_no_entry_time():
-    """한국 시간 22:00 ~ 23:29 (정규장 직전 가짜 급등 함정 구간) 신규 진입 금지"""
+    """한국 시간 21:30 ~ 익일 18:01 사이 신규 진입 및 스캔 전면 금지 (18:02 ~ 21:29 골든타임만 허용)"""
     kr_now = get_korea_now()
-    if kr_now.hour == 22:
+    # 18시 이전이거나 18:00~18:01인 경우 금지
+    if kr_now.hour < 18:
         return True
-    if kr_now.hour == 23 and kr_now.minute < 30:
+    if kr_now.hour == 18 and kr_now.minute < 2:
+        return True
+    # 21:30 이후(자정 넘어 새벽 시간대 포함) 신규 진입 금지
+    if kr_now.hour == 21 and kr_now.minute >= 30:
+        return True
+    if kr_now.hour >= 22:
         return True
     return False
 
@@ -153,7 +160,8 @@ def scan_premarket_top10():
             except ValueError:
                 continue
 
-            if price >= 2.0 and volume >= 100000:
+            # $2.0 ~ $20.0 사이 중소형주 및 거래량 10만 주 이상 필터
+            if MIN_PRICE <= price <= MAX_PRICE and volume >= 100000:
                 candidates.append(symbol)
                 if len(candidates) >= MAX_STOCKS:
                     break
@@ -164,9 +172,8 @@ def scan_premarket_top10():
 
 
 def trade_worker(ticker):
-    # 데이터 소스 일원화: 선별 즉시 yfinance 실시간 가격을 첫 감시가로 고정
     initial_price = get_realtime_premarket_price(ticker)
-    if not initial_price:
+    if not initial_price or not (MIN_PRICE <= initial_price <= MAX_PRICE):
         with lock:
             active_tickers.discard(ticker)
             completed_tickers.add(ticker)
@@ -217,7 +224,7 @@ def trade_worker(ticker):
             active_tickers.discard(ticker)
         return
 
-    # 2. 2분 경과 후 적정 상승 구간 검증 (+0.5% ~ +5.0%)
+    # 2. 2분 경과 후 적정 상승 구간 검증 (+0.2% ~ +6.5%)
     buy_price = get_realtime_premarket_price(ticker) or current_price
     rise_pct = ((buy_price - initial_price) / initial_price) * 100
 
@@ -358,7 +365,7 @@ def main():
         with lock:
             current_count = len(active_tickers)
 
-        # 22:00 ~ 23:29 신규 매수 금지 시간대에는 스캔 중단
+        # 18:02 ~ 21:29 골든타임에만 신규 종목 스캔 및 진입
         if not is_no_entry_time() and current_count < MAX_STOCKS:
             top_tickers = scan_premarket_top10()
             for ticker in top_tickers:
