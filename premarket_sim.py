@@ -9,16 +9,16 @@ from zoneinfo import ZoneInfo
 import os
 
 # ==========================================
-# [사용자 설정 구역 - 3차 튜닝 반영]
+# [사용자 설정 구역 - 4차 튜닝 반영]
 # ==========================================
 MAX_STOCKS = 10            # 최대 동시 감시 종목 수 (10개)
 INVEST_PER_STOCK = 500.0   # 종목당 매수 한도 ($500)
 MIN_PRICE = 2.0            # 최소 주가 ($2.0 이상)
-MAX_PRICE = 20.0           # 최대 주가 ($20.0 이하 - 고가주 호가 갭 손실 방지)
+MAX_PRICE = 20.0           # 최대 주가 ($20.0 이하)
 WAIT_SECONDS = 120         # 선별 후 지켜보는 시간 (2분 = 120초)
 DROP_CANCEL_PCT = -3.0     # 2분 대기 중 하락 매수 포기 기준 (-3.0%)
 MIN_RISE_PCT = 0.2         # 2분 경과 후 최소 상승 기준 (+0.2%)
-MAX_RISE_PCT = 6.5         # 2분 경과 후 최대 추격 허용 상한선 (+6.5%)
+MAX_RISE_PCT = 3.0         # 2분 경과 후 최대 추격 허용 상한선 (+3.0%로 하향)
 TAKE_PROFIT_PCT = 6.0      # 익절 기준 (+6.0%)
 STOP_LOSS_PCT = -4.5       # 손절 기준 (-4.5%)
 CHECK_INTERVAL = 5         # 주가 감시 주기 (5초)
@@ -90,12 +90,10 @@ def wait_until_premarket_open():
 def is_no_entry_time():
     """한국 시간 21:30 ~ 익일 18:01 사이 신규 진입 및 스캔 전면 금지 (18:02 ~ 21:29 골든타임만 허용)"""
     kr_now = get_korea_now()
-    # 18시 이전이거나 18:00~18:01인 경우 금지
     if kr_now.hour < 18:
         return True
     if kr_now.hour == 18 and kr_now.minute < 2:
         return True
-    # 21:30 이후(자정 넘어 새벽 시간대 포함) 신규 진입 금지
     if kr_now.hour == 21 and kr_now.minute >= 30:
         return True
     if kr_now.hour >= 22:
@@ -160,7 +158,6 @@ def scan_premarket_top10():
             except ValueError:
                 continue
 
-            # $2.0 ~ $20.0 사이 중소형주 및 거래량 10만 주 이상 필터
             if MIN_PRICE <= price <= MAX_PRICE and volume >= 100000:
                 candidates.append(symbol)
                 if len(candidates) >= MAX_STOCKS:
@@ -210,7 +207,7 @@ def trade_worker(ticker):
                     "매수수량": 0,
                     "투자금($)": 0,
                     "손익금($)": 0,
-                    "수익률(%)": round(diff_pct, 2),
+                    "변동률/수익률(%)": round(diff_pct, 2),
                     "진입시각": detect_time,
                     "종료시각": get_korea_now().strftime("%H:%M:%S")
                 })
@@ -224,7 +221,7 @@ def trade_worker(ticker):
             active_tickers.discard(ticker)
         return
 
-    # 2. 2분 경과 후 적정 상승 구간 검증 (+0.2% ~ +6.5%)
+    # 2. 2분 경과 후 적정 상승 구간 검증 (+0.2% ~ +3.0%)
     buy_price = get_realtime_premarket_price(ticker) or current_price
     rise_pct = ((buy_price - initial_price) / initial_price) * 100
 
@@ -240,7 +237,7 @@ def trade_worker(ticker):
             "매수수량": 0,
             "투자금($)": 0,
             "손익금($)": 0,
-            "수익률(%)": round(rise_pct, 2),
+            "변동률/수익률(%)": round(rise_pct, 2),
             "진입시각": detect_time,
             "종료시각": get_korea_now().strftime("%H:%M:%S")
         })
@@ -261,7 +258,7 @@ def trade_worker(ticker):
             "매수수량": 0,
             "투자금($)": 0,
             "손익금($)": 0,
-            "수익률(%)": round(rise_pct, 2),
+            "변동률/수익률(%)": round(rise_pct, 2),
             "진입시각": detect_time,
             "종료시각": get_korea_now().strftime("%H:%M:%S")
         })
@@ -302,7 +299,7 @@ def trade_worker(ticker):
                 "매수수량": shares,
                 "투자금($)": actual_invest,
                 "손익금($)": pnl_dollar,
-                "수익률(%)": round(profit_pct, 2),
+                "변동률/수익률(%)": round(profit_pct, 2),
                 "진입시각": buy_time,
                 "종료시각": sell_time
             })
@@ -323,7 +320,7 @@ def trade_worker(ticker):
                 "매수수량": shares,
                 "투자금($)": actual_invest,
                 "손익금($)": pnl_dollar,
-                "수익률(%)": round(profit_pct, 2),
+                "변동률/수익률(%)": round(profit_pct, 2),
                 "진입시각": buy_time,
                 "종료시각": sell_time
             })
